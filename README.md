@@ -391,3 +391,7 @@ account under `confirmed`, and wording you expect but have not seen under
 ## License
 
 [MIT](LICENSE)
+
+### Poll schedule diagnostics
+
+The account's last successful update sensor exposes `poll_paused` and `poll_interval_seconds`. The interval follows the coordinator, including changes in overnight cadence. A paused account publishes a null interval. The timestamp continues to represent the last successful retrieval.
