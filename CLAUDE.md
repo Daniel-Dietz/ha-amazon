@@ -83,6 +83,20 @@ the structured state a response carries over anything meant for display.
   readable, so a page without order lines that carries the marker is fetched
   once more that way. `describe_page` reports `encrypted yes` when even that
   stayed encrypted.
+- **The consumer orders list is read page by page** (#79): `page=0` is the
+  first, so later pages are `?page=N`. The client follows the **pagination
+  bar's own link** to page N (`orders_page_link`: only inside `a-pagination`,
+  only the orders path, so its `timeFilter` is kept) and reads the same page
+  again without the script when the list is encrypted. It stops at a page
+  with nothing open and nothing delivered within `DELIVERED_LOOKBACK_DAYS`, at
+  a page adding no new order, and at `MAX_ORDER_PAGES` (one-shot warning only
+  when a further page exists); a failed later page keeps what was read, a
+  429/503 or a refused session fails the poll. amazon.nl has the bar.
+  amazon.de has none (reporter, 2026-12-01): the page ends with a
+  `chunkState` script whose `nextStartIndex` names the next ten orders, read
+  as `?startIndex=<n>` (`orders_chunk_link`); the last chunk names none. A
+  storefront paginating another way is read as one page. An old line
+  whose wording or date can't be read keeps the walk going to the cap.
 - **`raw.stops_away` comes from the live map's callout** (`mapTracking.calloutMessage`,
   confirmed on amazon.de by #24's reporter, 2026-11-09): text only, so it is
   parsed from "N Stopps entfernt", "N stops away" (the English wording is
@@ -185,7 +199,7 @@ the structured state a response carries over anything meant for display.
   line shows it. Milestones and short statuses are mapped only once a
   real page has shown them (`ORDERED`, `SHIPPED`, `OUT_FOR_DELIVERY`,
   `DELIVERED`; `ORDER_PLACED`, `IN_TRANSIT`, `OUT_FOR_DELIVERY`, `DELIVERED`,
-  `PICKED_UP`): do not add names no capture has shown. An unmapped milestone
+  `PICKED_UP`, `AVAILABLE_FOR_PICKUP`): do not add names no capture has shown. An unmapped milestone
   warns once even when the timeline resolves the status (maintainer decision): that warning is
   how the milestone map grows, so don't silence it.
 - **An untrackable shipment is assumed delivered** (#47, maintainer decision):
@@ -205,23 +219,34 @@ the structured state a response carries over anything meant for display.
   `collected` wording (amazon.fr's `Prélevé le <date>`, an Amazon Locker parcel
   already collected, #58; it is `delivered` and gives its day like `Livré`); `pickup_point` stays `None` until a real name is
   seen. Both pickup sensors (`en_route_to_pickup_point`, `awaiting_pickup`) are
-  exposed and read 0 for now. Pending: no real pickup-point parcel has been
-  seen waiting, so no milestone, short status or timeline wording maps to
-  `AT_PICKUP_POINT` yet; map it once a capture shows one.
+  exposed. A parcel waiting at an Amazon pickup point is `at_pickup_point`
+  (amazon.fr, #81): short status `AVAILABLE_FOR_PICKUP` and the timeline's
+  "Livré au point de collecte Amazon", though its order line already reads
+  `Livré : <date>`. Such a parcel is never cached as final and keeps being read
+  past the delivered lookback while its last record says so, so the collection
+  (`PICKED_UP`, mapped delivered) is seen. Pending: a pickup point's name, and
+  any milestone or other storefront's wording.
 - **Window:** `planned_window` (Home Assistant's zone) and `planned_for_status` in
   `account/parcels.py` keep the predicted window and empty it once delivered;
   `next_delivery` skips a parcel whose window has ended.
 - **Delivery window** only when the tracking page predicts one: the times come
-  from the promise text, the day from the countdown to the window's end, and the
-  two must agree within an hour or the window is dropped with a one-shot
-  warning. Never on a delivered parcel. The countdown is seen on amazon.fr; amazon.de's
+  from the promise text, the day from the day word it carries (`today`,
+  `tomorrow`, a weekday: the next such day, today included; the first
+  today, weekday or tomorrow word of any language in the text decides, after
+  the per-language `window_day` patterns; Spanish `la mañana` is the morning,
+  not tomorrow), else **today** (maintainer decision, #77). The countdown
+  (`timeUntilPredictedDeliveryWindowEnd`) is not read: Amazon's predicted end
+  can fall well inside the announced window. So a day word a
+  language has no word for (`upcoming_weekdays`, `tomorrow`) is silently read
+  as today: add the word. The fr, es, it, pl and sv weekdays and the fr, it,
+  pl, sv "tomorrow" are plain vocabulary, not yet seen on a real Amazon line. Times that cannot be read (a reversed window) warn once.
+  Never on a delivered parcel. amazon.de's
   promise reads "Zustellung heute 17h - 19h" (#24), so the `17h`/`17h30` shape
-  is read too, as are bare 12-hour hours (`3 pm - 6 pm`, #39). amazon.de
-  sends no countdown (#24, #37), in English either (#39): a window without
-  one takes its day from the message's own `Ankunft`/`Zustellung` +
-  `heute`/`morgen`, `[Now] arriving` + `today`/`tomorrow`, or amazon.nl's
-  rescheduled `Bezorging nu op <weekday>` (the next such day, today included) and `Bezorging` + `vandaag`/`morgen`, in the page's zone; one naming no such day warns once
-  instead of being dropped silently.
+  is read too, as are bare 12-hour hours (`3 pm - 6 pm`, #39), and amazon.fr's
+  "Arrive aujourd’hui 13:15 - 17:15" (#77). Day words: `Ankunft`/`Zustellung` +
+  `heute`/`morgen`/a weekday, `[Now] arriving` + `today`/`tomorrow`, amazon.fr's
+  `Arrive aujourd’hui`, or amazon.nl's
+  rescheduled `Bezorging nu op <weekday>` and `Bezorging` + `vandaag`/`morgen`, in the page's zone.
   Fallback: an order line naming only a day (`Arriving tomorrow`, `today`,
   `Arriving Oct 27`, `Oct 27-29`, `Oct 30-Nov 2`, day first as amazon.de
   writes in English, `Arriving 20 November`, `3-5 November`,
@@ -238,11 +263,10 @@ the structured state a response carries over anything meant for display.
   whole-day window, 00:00 to 23:59:59 in the page's zone, else the HA zone
   `read_at` carries; the calendar shows it as an all-day event (#43). The timed window wins when both exist. A timed order
   line (`Arriving today 6 pm – 10 pm`, #40) gives its times only when the
-  tracking page carries no promise of its own, so a window the countdown
-  check dropped never returns through the order line; otherwise, or when
+  tracking page carries no promise of its own; otherwise, or when
   the times are unreadable, it gives the day its `window_day` word names.
   An overnight window (`Arriving overnight 1 AM – 6 AM`, amazon.com, #62,
-  in the order line and the promise alike, with no countdown) is the next
+  in the order line and the promise alike) is the next
   one whose end is still ahead of the read, so a window read at 07:00 is the
   coming night's; it starts the evening before when it spans midnight. The
   order line's overnight times follow the same promise rule as any timed
@@ -519,6 +543,18 @@ stays unit-testable without Home Assistant. Config: `ConfigEntry.runtime_data`
 `icons.json`, translated units, `_attr_attribution`, `_unrecorded_attributes` on
 anything with a parcel list or `raw`. Over-redact diagnostics — they get pasted
 into public issues.
+
+## Next expected update diagnostic
+
+The per-config-entry timestamp sensor `next_update` has diagnostic entity
+category and estimates the next automatic update as the last successful
+retrieval plus the current coordinator interval. The existing `last_update`
+entity remains unchanged. An unknown estimate is distinct from a failed
+coordinator update (unavailable). `poll_paused` is true only when automatic
+polling is disabled or the coordinator has no update interval; the overnight
+quiet window is not a pause. The timestamp is an estimate, not the exact
+scheduler deadline, and consumers should allow for scheduling delays and
+backoff. Do not treat a forecast alone as proof of successful retrieval.
 
 ## Running tests
 

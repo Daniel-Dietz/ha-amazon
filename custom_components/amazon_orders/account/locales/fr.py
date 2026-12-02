@@ -44,6 +44,16 @@ LOCALE = Locale(
         "déc": 12,
     },
     today=("aujourd'hui",),
+    tomorrow=("demain",),
+    upcoming_weekdays=(
+        "lundi",
+        "mardi",
+        "mercredi",
+        "jeudi",
+        "vendredi",
+        "samedi",
+        "dimanche",
+    ),
     yesterday=("hier",),
     # "Livré jeudi", within the past week.
     past_weekdays=(
@@ -59,6 +69,8 @@ LOCALE = Locale(
     delivery_by=("Livraison par", "Expédié avec"),
     tracking_id_labels=("Numéro de suivi",),
     collected=("prélevé",),
+    # "Arrive aujourd’hui 13:15 - 17:15" (#77): the message names the day.
+    window_day=(r"arrive\s+(?P<rel>aujourd['’]hui)\b",),
     unnamed_carrier_headers=("informations sur la livraison",),
     # "5 livraisons avant la vôtre." (amazon.fr); the singular is plausible.
     stops_away=("livraisons avant la vôtre", "livraison avant la vôtre"),
@@ -66,6 +78,8 @@ LOCALE = Locale(
         "le colis a quitté les locaux de l'expéditeur": ParcelStatus.IN_TRANSIT,
         "le colis est arrivé à l'agence de livraison finale": ParcelStatus.IN_TRANSIT,
         "en cours de livraison": ParcelStatus.OUT_FOR_DELIVERY,
+        # #81: the parcel waits at a pickup point, so it is not yet collected.
+        "livré au point de collecte amazon": ParcelStatus.AT_PICKUP_POINT,
         "livré": ParcelStatus.DELIVERED,
     },
     delivered_events=("livré",),
