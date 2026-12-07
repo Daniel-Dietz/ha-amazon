@@ -1,5 +1,11 @@
 # Amazon Parcel Tracker
 
+This fork uses the exact published upstream Amazon 1.4.0 tree from
+`ha-parcel-integrations/ha-amazon@1828dd9a75ddbf5aa85d9c09ae20cfefd37db4ab`
+as its installation baseline. Its scheduling correction keeps cached startup
+republishing separate from successful retrieval evidence. Upstream attribution,
+licences, account access and polling intervals are preserved.
+
 <!-- ha-marketplace:exclude-start -->
 [![Release](https://img.shields.io/github/v/release/ha-parcel-integrations/ha-amazon.svg)](https://github.com/ha-parcel-integrations/ha-amazon/releases)
 [![Downloads](https://img.shields.io/github/downloads/ha-parcel-integrations/ha-amazon/total.svg)](https://github.com/ha-parcel-integrations/ha-amazon/releases)
@@ -213,7 +219,7 @@ Each parcel's `contents` shows the titles of its order lines; the `amazon_orders
 
 ### Next expected update
 
-The diagnostic **Next expected update** sensor estimates when the next automatic refresh is due, so a dashboard can tell current data from a stalled integration. It is unknown when polling is disabled or before the first successful poll; allow a small grace period, since the time is an estimate. See [Polling diagnostics](docs/polling-diagnostics.md).
+The diagnostic **Next expected update** sensor estimates when the next automatic refresh is due, so a dashboard can tell current data from a stalled integration. It follows the current polling schedule, including cached republishing after Home Assistant starts, and is unknown when polling is disabled or no schedule is known. The last successful retrieval remains separate; allow a small grace period, since the time is an estimate. See [Polling diagnostics](docs/polling-diagnostics.md).
 
 ## Parcel status reference
 

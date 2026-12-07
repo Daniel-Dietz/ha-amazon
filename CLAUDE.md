@@ -1,5 +1,11 @@
 # Working in this repository
 
+This fork uses the exact published upstream Amazon 1.4.0 tree from
+`ha-parcel-integrations/ha-amazon@1828dd9a75ddbf5aa85d9c09ae20cfefd37db4ab`
+as its installation baseline. Its scheduling correction keeps cached startup
+republishing separate from successful retrieval evidence. Upstream attribution,
+licences, account access and polling intervals are preserved.
+
 Home Assistant custom integration for **Amazon** parcel tracking.
 Distributed via HACS; not part of HA core. One carrier in the
 [ha-parcel-integrations](https://github.com/ha-parcel-integrations) suite,
@@ -554,8 +560,11 @@ into public issues.
 
 ## Next expected update diagnostic
 
-`next_update` (diagnostic timestamp) is last successful poll + the coordinator's
-current interval; the consumer contract lives in `docs/polling-diagnostics.md`.
+`next_update` (diagnostic timestamp) is the current UTC `poll_schedule_time` +
+the coordinator's interval; the consumer contract lives in `docs/polling-diagnostics.md`.
+The anchor changes whenever a publish or failed cycle sets the interval. Cached
+startup hand-off reschedules polling without changing `last_success_time` or
+making another account request.
 `poll_paused` is true only when polling is disabled or there is no interval: the
 quiet window is not a pause. It is an estimate (stagger, backoff), never proof of
 a successful retrieval.

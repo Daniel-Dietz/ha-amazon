@@ -364,12 +364,12 @@ class AmazonNextUpdateSensor(CoordinatorEntity[AmazonCoordinator], SensorEntity)
 
     @property
     def native_value(self) -> datetime | None:
-        """Estimate the next update from the successful poll and effective interval."""
+        """Estimate the next update from the current polling schedule."""
         interval = self.coordinator.update_interval
-        last_success = self.coordinator.last_success_time
-        if self._entry.pref_disable_polling or interval is None or last_success is None:
+        scheduled_at = self.coordinator.poll_schedule_time
+        if self._entry.pref_disable_polling or interval is None or scheduled_at is None:
             return None
-        return last_success + interval
+        return scheduled_at + interval
 
     @property
     def extra_state_attributes(self) -> dict[str, bool]:
