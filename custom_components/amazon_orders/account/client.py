@@ -27,6 +27,7 @@ from yarl import URL
 from ..const import (
     DELIVERED_LOOKBACK_DAYS,
     MAX_BUSINESS_PAGES,
+    MAX_ORDER_PAGES,
     MAX_TRACK_LOADS,
     ORDERS_PATHS,
     REQUEST_PAUSE_SECONDS,
@@ -52,6 +53,8 @@ from .pages import (
     is_track_page_path,
     live_token_rejected,
     looks_signed_out,
+    orders_chunk_link,
+    orders_page_link,
     page_timezone,
     parse_business_cards,
     parse_business_shell,
@@ -219,11 +222,13 @@ class AmazonClient:
                 failure = err
                 continue
             if tiles := parse_order_tiles(page, today):
-                return tiles
+                return await self._more_tiles(path, page, tiles, today, "")
             if is_csd_encrypted(page):
                 page = await self._fetch_page(f"{path}?{DISABLE_CSD_QUERY}")
                 if tiles := parse_order_tiles(page, today):
-                    return tiles
+                    return await self._more_tiles(
+                        path, page, tiles, today, f"&{DISABLE_CSD_QUERY}"
+                    )
             if parse_business_shell(page) is not None:
                 return await self._fetch_business_tiles(path, page, today)
             returned.append(describe_page(self._landed_on, page))
@@ -238,6 +243,54 @@ class AmazonClient:
             f" back: {'; '.join(returned)}.",
         )
         return []
+
+    async def _more_tiles(
+        self, path: str, page: str, tiles: list[OrderTile], today: date, extra: str
+    ) -> list[OrderTile]:
+        """Follow the orders page to its next pages while they can still matter.
+
+        Orders come newest first, so the walk ends at the first page holding
+        nothing open and nothing delivered within the lookback window.
+        """
+        if path != ORDERS_PATHS[0]:
+            return tiles
+        cutoff = today - timedelta(days=DELIVERED_LOOKBACK_DAYS)
+        seen = {tile.order_id for tile in tiles}
+        page_tiles = tiles
+        for page_number in range(1, MAX_ORDER_PAGES + 1):
+            link = orders_page_link(page, page_number) or orders_chunk_link(page)
+            if link is None or not any(
+                not tile.delivered
+                or not tile.delivered_on
+                or tile.delivered_on >= cutoff
+                for tile in page_tiles
+            ):
+                return tiles
+            if page_number == MAX_ORDER_PAGES:
+                warn_once(
+                    "order-pages-capped",
+                    f"The Amazon orders list is longer than {MAX_ORDER_PAGES} pages;"
+                    " older orders are not read.",
+                )
+                return tiles
+            try:
+                page = await self._fetch_page(f"{link}{extra}")
+            except AmazonAuthError:
+                raise
+            except AmazonApiError as err:
+                if err.status_code in (429, 503):
+                    raise
+                return tiles
+            page_tiles = [
+                tile
+                for tile in parse_order_tiles(page, today)
+                if tile.order_id not in seen
+            ]
+            if not page_tiles:
+                return tiles
+            seen.update(tile.order_id for tile in page_tiles)
+            tiles = tiles + page_tiles
+        return tiles
 
     async def _fetch_business_tiles(
         self, path: str, shell: str, today: date
@@ -562,12 +615,23 @@ class AmazonClient:
         The milestone can say delivered before the order line carries the
         delivery date; reading it once more the next day picks that date up.
         """
+        status = resolve_status(record)
+        # Waiting at a pickup point: its order line already reads delivered, but
+        # the collection is still to come.
+        if status is ParcelStatus.AT_PICKUP_POINT:
+            return False
         # The resolved status, so a parcel collected from a locker counts too.
-        if not (tiles[0].delivered or resolve_status(record) is ParcelStatus.DELIVERED):
+        if not (tiles[0].delivered or status is ParcelStatus.DELIVERED):
             return False
         if _delivered_at(record) is not None:
             return True
         return self._undated.setdefault(key, today) < today
+
+    def _waiting_at_pickup_point(self, key: _ShipmentKey) -> bool:
+        last = self._last.get(key)
+        return (
+            last is not None and resolve_status(last[0]) is ParcelStatus.AT_PICKUP_POINT
+        )
 
     def _last_tried(self, key: _ShipmentKey) -> datetime | None:
         tried = [self._last[key][1]] if key in self._last else []
@@ -612,7 +676,12 @@ class AmazonClient:
             lead = group[0]
             if key in self._final:
                 continue
-            if lead.delivered and lead.delivered_on and lead.delivered_on < cutoff:
+            if (
+                lead.delivered
+                and lead.delivered_on
+                and lead.delivered_on < cutoff
+                and not self._waiting_at_pickup_point(key)
+            ):
                 continue
             work.append(key)
 

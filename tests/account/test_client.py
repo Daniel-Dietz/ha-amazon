@@ -14,7 +14,11 @@ from custom_components.amazon_orders.account.errors import (
     AmazonLiveRefusedError,
 )
 from custom_components.amazon_orders.account.pages import business_cards_found
-from custom_components.amazon_orders.account.parcels import normalize_parcel
+from custom_components.amazon_orders.account.parcels import (
+    normalize_parcel,
+    resolve_status,
+)
+from custom_components.amazon_orders.const import MAX_ORDER_PAGES, ParcelStatus
 
 from ..fakes import FakeResponse, FakeSession
 from ..payloads import (
@@ -422,6 +426,32 @@ async def test_a_parcel_collected_from_a_locker_is_cached_too():
     await client.async_get_parcels()
     await client.async_get_parcels()
     assert sum("ship-track" in url for url in _gets(session)) == 1
+
+
+async def test_a_parcel_waiting_at_a_pickup_point_is_read_until_collected():
+    # #81: its order line already reads delivered, and keeps doing so for days.
+    session = _session(_delivered_tile("SHIPpickup1", days_ago=2))
+    _shipment(
+        session,
+        "SHIPpickup1",
+        milestone=None,
+        short_status="AVAILABLE_FOR_PICKUP",
+        events=DELIVERED_EVENTS,
+    )
+    client = _client(session)
+
+    [first] = await client.async_get_parcels()
+    session.add(
+        "GET",
+        "/your-orders/orders",
+        FakeResponse(200, orders_page(_delivered_tile("SHIPpickup1", days_ago=9))),
+    )
+    [second] = await client.async_get_parcels()
+
+    assert resolve_status(first) is ParcelStatus.AT_PICKUP_POINT
+    assert resolve_status(second) is ParcelStatus.AT_PICKUP_POINT
+    assert sum("ship-track" in url for url in _gets(session)) == 2
+    assert client._final == {}
 
 
 async def test_in_flight_shipment_is_re_read_every_poll():
@@ -912,6 +942,65 @@ async def test_shipments_that_left_the_orders_page_are_forgotten():
 # ---------------------------------------------------------------------------
 
 
+def _pagination(last: int, current: int) -> str:
+    links = "".join(
+        f'<li><a href="/your-orders/orders?timeFilter=year-2026&amp;page={n}&amp;ref_=x">{n + 1}</a></li>'
+        for n in range(last + 1)
+        if n != current
+    )
+    return f'<ul class="a-pagination">{links}</ul>'
+
+
+def _paged_session(*pages: list[str]) -> FakeSession:
+    session = _session()
+    for number, tiles in enumerate(pages):
+        fragment = f"page={number}&" if number else "/your-orders/orders"
+        body = orders_page(*tiles) + _pagination(len(pages) - 1, number)
+        session.add("GET", fragment, FakeResponse(200, body))
+    return session
+
+
+def _order(n: int, **kwargs) -> str:
+    return _active_tile(f"SHIP{n:07d}", order_id=f"000-{n:07d}-0000001", **kwargs)
+
+
+async def test_older_orders_are_read_from_the_next_orders_page():
+    session = _paged_session([_order(1), _order(2)], [_order(3)])
+    tiles = await _client(session)._fetch_tiles(date.today())
+
+    assert [t.shipment_id for t in tiles] == [
+        "SHIP0000001",
+        "SHIP0000002",
+        "SHIP0000003",
+    ]
+    assert any("page=1" in url for url in _gets(session))
+
+
+async def test_the_walk_stops_at_a_page_of_old_deliveries():
+    old = _delivered_tile("SHIPold0001", days_ago=30, order_id="000-0000001-0000001")
+    session = _paged_session([old], [_order(2)])
+    tiles = await _client(session)._fetch_tiles(date.today())
+
+    assert [t.shipment_id for t in tiles] == ["SHIPold0001"]
+    assert not any("page=1" in url for url in _gets(session))
+
+
+async def test_a_page_without_a_pagination_bar_is_the_only_page():
+    session = _session(_order(1))
+    tiles = await _client(session)._fetch_tiles(date.today())
+
+    assert len(tiles) == 1
+    assert not any("page=1" in url for url in _gets(session))
+
+
+async def test_orders_past_the_first_page_stay_listed():
+    session = _paged_session([_order(1)], [_order(2)])
+    session.add("GET", "pop?", FakeResponse(200, pop_page(None)))
+    records = await _client(session).async_get_parcels()
+
+    assert len(records) == 2
+
+
 async def test_legacy_history_page_is_the_fallback_for_a_missing_orders_page():
     session = _session(orders_status=404)
     session.add(
@@ -1130,6 +1219,7 @@ async def test_the_warning_says_what_kind_of_page_came_back(caplog):
 
     assert '/errors/validateCaptcha: title "Bot & check #"' in caplog.text
     assert "captcha yes, Business no, encrypted no" in caplog.text
+    assert "tracking links 0, order ids 0, yohtmlc 0, scripts 0" in caplog.text
     # The fallback path is reported too.
     assert 'title ""' in caplog.text
 
@@ -1665,3 +1755,141 @@ async def test_a_remembered_item_page_is_dropped_once_a_sibling_ships():
     records = await client.async_get_parcels()
     unshipped = next(r for r in records if r["shipment_id"].endswith("lineitem0002"))
     assert unshipped["track_path"] is None
+
+
+async def test_a_page_without_order_lines_counts_its_structure_not_its_ids(caplog):
+    page = (
+        "<html><title>Orders</title><script></script>"
+        '<a href="/progress-tracker/package?orderId=111-2222222-3333333">x</a>'
+        '<div class="yohtmlc-order-id">111-2222222-3333333</div></html>'
+    )
+    session = _session()
+    session.add("GET", "/your-orders/orders", FakeResponse(200, page))
+
+    await _client(session).async_get_parcels()
+
+    assert "tracking links 1, order ids 1, yohtmlc 1, scripts 1" in caplog.text
+    assert "111-2222222-3333333" not in caplog.text
+
+
+def _many_pages(count: int) -> FakeSession:
+    return _paged_session(*([_order(n)] for n in range(1, count + 1)))
+
+
+async def test_a_later_page_refused_for_rate_limiting_fails_the_poll():
+    session = _paged_session([_order(1)], [_order(2)])
+    session.add("GET", "page=1&", FakeResponse(429, ""))
+    with pytest.raises(AmazonApiError) as excinfo:
+        await _client(session)._fetch_tiles(date.today())
+    assert excinfo.value.status_code == 429
+
+
+async def test_a_later_page_asking_for_sign_in_raises_reauth():
+    session = _paged_session([_order(1)], [_order(2)])
+    session.add(
+        "GET",
+        "page=1&",
+        FakeResponse(200, "<html></html>", url="https://www.amazon.nl/ap/signin"),
+    )
+    with pytest.raises(AmazonAuthError):
+        await _client(session)._fetch_tiles(date.today())
+
+
+async def test_a_later_page_that_fails_keeps_what_was_read():
+    session = _paged_session([_order(1)], [_order(2)])
+    session.add("GET", "page=1&", FakeResponse(500, ""))
+    tiles = await _client(session)._fetch_tiles(date.today())
+    assert [t.shipment_id for t in tiles] == ["SHIP0000001"]
+
+
+async def test_a_page_repeating_the_first_adds_nothing():
+    first = [_order(1)]
+    session = _paged_session(first, first)
+    tiles = await _client(session)._fetch_tiles(date.today())
+    assert [t.shipment_id for t in tiles] == ["SHIP0000001"]
+    assert len([u for u in _gets(session) if "page=1&" in u]) == 1
+
+
+async def test_the_walk_is_capped_and_says_so(caplog):
+    session = _many_pages(MAX_ORDER_PAGES + 2)
+    tiles = await _client(session)._fetch_tiles(date.today())
+    assert len(tiles) == MAX_ORDER_PAGES
+    assert not any(f"page={MAX_ORDER_PAGES}&" in url for url in _gets(session))
+    assert f"longer than {MAX_ORDER_PAGES} pages" in caplog.text
+
+
+async def test_a_list_of_exactly_the_cap_does_not_warn(caplog):
+    tiles = await _client(_many_pages(MAX_ORDER_PAGES))._fetch_tiles(date.today())
+    assert len(tiles) == MAX_ORDER_PAGES
+    assert "pages;" not in caplog.text
+
+
+async def test_the_next_pages_of_an_encrypted_list_are_read_without_the_script():
+    session = _session()
+    session.add(
+        "GET",
+        "/your-orders/orders",
+        FakeResponse(200, '<div class="csd-encrypted-sensitive">x</div>'),
+    )
+    session.add(
+        "GET",
+        "disableCsd=no-js",
+        FakeResponse(200, orders_page(_order(1)) + _pagination(1, 0)),
+    )
+    session.add(
+        "GET",
+        "page=1&",
+        FakeResponse(200, orders_page(_order(2)) + _pagination(1, 1)),
+    )
+    tiles = await _client(session)._fetch_tiles(date.today())
+    assert len(tiles) == 2
+    assert any("page=1&" in u and "disableCsd=no-js" in u for u in _gets(session))
+
+
+async def test_only_the_pagination_bar_and_the_orders_list_are_followed():
+    page = (
+        orders_page(_order(1))
+        + '<a href="/your-orders/orders?page=1&amp;ref_=x">menu</a>'
+        + '<ul class="a-pagination"><li><a href="/other?page=1">2</a></li></ul>'
+    )
+    session = _session()
+    session.add("GET", "/your-orders/orders", FakeResponse(200, page))
+    tiles = await _client(session)._fetch_tiles(date.today())
+    assert len(tiles) == 1
+    assert not any("page=1" in url for url in _gets(session))
+
+
+def _chunk(next_start: int | None) -> str:
+    state = {"nextContinuationToken": "1", "timeFilter": "months-3"}
+    if next_start is not None:
+        state["nextStartIndex"] = next_start
+    return (
+        '<script type="a-state" data-a-state="{&quot;key&quot;:&quot;chunkState&quot;}">'
+        + json.dumps(state)
+        + "</script>"
+    )
+
+
+async def test_a_list_that_loads_in_chunks_is_read_chunk_by_chunk():
+    # #79, amazon.de: no pagination bar, a chunkState script names the next index.
+    session = _session()
+    session.add(
+        "GET",
+        "/your-orders/orders",
+        FakeResponse(200, orders_page(_order(1)) + _chunk(10)),
+    )
+    session.add(
+        "GET", "startIndex=10", FakeResponse(200, orders_page(_order(2)) + _chunk(20))
+    )
+    session.add(
+        "GET", "startIndex=20", FakeResponse(200, orders_page(_order(3)) + _chunk(None))
+    )
+
+    tiles = await _client(session)._fetch_tiles(date.today())
+
+    assert [t.shipment_id for t in tiles] == [
+        "SHIP0000001",
+        "SHIP0000002",
+        "SHIP0000003",
+    ]
+    assert not any("startIndex=30" in url for url in _gets(session))

@@ -16,7 +16,7 @@ from datetime import UTC, date, datetime, time, timedelta, tzinfo
 from typing import Any
 from urllib.parse import parse_qs, urlparse
 
-from ..const import ParcelStatus
+from ..const import ORDERS_PATHS, ParcelStatus
 from .locales import (
     ARRIVAL_LEADS,
     ARRIVAL_PATTERNS,
@@ -113,16 +113,19 @@ _POD_REGION_RE = re.compile(
     re.S,
 )
 _POD_IMG_RE = re.compile(r"<img\b[^>]*>", re.S)
+# The desktop tracking page's map card names the recipient and the address.
+_MAP_CARD_RE = re.compile(r'<div[^>]*class="map-attributes"[^>]*>', re.S)
+_MAP_ATTR_RE = re.compile(r'\b(data-[\w-]+)="([^"]*)"')
+_US_ZIP_RE = re.compile(r"\b(\d{5}(?:-\d{4})?)\s*$")
 _POD_SRC_RE = re.compile(r'\b(data-src|src)="([^"]+)"')
 
-# "14:00 - 16:30" in the promise message, with the countdown to its end.
+# "14:00 - 16:30" in the promise message.
 # "14:00 - 16:30", "2:00 PM - 4:30 PM", and amazon.de's "17h - 19h".
 _WINDOW_TIME = (
     r"\d{1,2}:\d{2}(?:\s*[AaPp][Mm])?|\d{1,2}\s*[AaPp][Mm]|\d{1,2}h(?:\d{2})?"
 )
+_DAY_WORD_RE = re.compile(r"[^\W\d_]+(?:'[^\W\d_]+)?")
 _WINDOW_RE = re.compile(rf"({_WINDOW_TIME})\s*[-–]\s*({_WINDOW_TIME})")
-_WINDOW_END_KEY = "timeUntilPredictedDeliveryWindowEnd"
-_WINDOW_TOLERANCE = timedelta(hours=1)
 # A courier the page does not name: the Colissimo id shape, amazon.fr only.
 _LA_POSTE_ID_RE = re.compile(r"\d[A-Z]\d{11}")
 _LA_POSTE_STOREFRONTS = {"amazon.fr"}
@@ -197,6 +200,7 @@ class OrderTile:
     status_note: str | None
     placed_on: date | None
     delivered_on: date | None
+    # Which of an order's identically titled lines this is.
     position: int = 0
     delivered_time: time | None = None
     # False for a line whose link leads to no tracking (a Business order page).
@@ -208,11 +212,16 @@ class OrderTile:
 
         An order that has not been dispatched has no shipment id; its line id
         (else its place on the page) keeps it distinct, and the key is
-        replaced by the real shipment id once one exists.
+        replaced by the real shipment id once one exists. The page's order of
+        cards is not stable between reads, so a line with no id is told apart
+        by its title.
         """
         if self.shipment_id:
             return self.shipment_id
-        return f"{self.order_id}-{self.line_item_id or self.position}"
+        if self.line_item_id:
+            return f"{self.order_id}-{self.line_item_id}"
+        digest = hashlib.sha1(self.title.encode()).hexdigest()[:10]
+        return f"{self.order_id}-t{digest}-{self.position}"
 
     @property
     def key(self) -> tuple[str, str, str]:
@@ -239,6 +248,7 @@ class TrackInfo:
     zone: tzinfo | None = None
     stops_away: int | None = None
     live_token: str | None = None
+    ship_to: dict[str, str | None] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -293,7 +303,10 @@ def describe_page(path: str, page: str) -> str:
         f" item-card {page.count('item-card')}, order-card {page.count('order-card')},"
         f" captcha {'yes' if 'captcha' in page.lower() else 'no'},"
         f" Business {'yes' if 'yourOrdersStateData' in page else 'no'},"
-        f" encrypted {'yes' if is_csd_encrypted(page) else 'no'}"
+        f" encrypted {'yes' if is_csd_encrypted(page) else 'no'},"
+        f" tracking links {page.count('/progress-tracker/package')},"
+        f" order ids {len(set(_ORDER_ID_RE.findall(page)))},"
+        f" yohtmlc {page.count('yohtmlc')}, scripts {page.lower().count('<script')}"
     )
 
 
@@ -336,11 +349,52 @@ def _resolve_day_month(
     return found
 
 
+_PAGINATION_RE = re.compile(r"<ul[^>]*\ba-pagination\b[^>]*>(.*?)</ul>", re.S)
+_HREF_RE = re.compile(r'href="([^"]+)"')
+
+
+def orders_page_link(page: str, number: int) -> str | None:
+    """Return the pagination bar's own link to page ``number`` of the orders list."""
+    bar = _PAGINATION_RE.search(page)
+    if bar is None:
+        return None
+    for raw in _HREF_RE.findall(bar.group(1)):
+        link = urlparse(html.unescape(raw))
+        if link.path == ORDERS_PATHS[0] and parse_qs(link.query).get("page") == [
+            str(number)
+        ]:
+            return f"{link.path}?{link.query}"
+    return None
+
+
+_CHUNK_STATE_RE = re.compile(
+    r'<script[^>]*data-a-state="[^"]*chunkState[^"]*"[^>]*>(.*?)</script>', re.S
+)
+
+
+def orders_chunk_link(page: str) -> str | None:
+    """Return the link to the next chunk of a list that loads as it is scrolled.
+
+    amazon.de ends the orders page with a ``chunkState`` script naming the
+    index the next ten orders start at (#79); the last chunk names none.
+    """
+    state = _CHUNK_STATE_RE.search(page)
+    if state is None:
+        return None
+    try:
+        start = json.loads(state.group(1)).get("nextStartIndex")
+    except (ValueError, AttributeError):
+        return None
+    if isinstance(start, bool) or not isinstance(start, int) or start <= 0:
+        return None
+    return f"{ORDERS_PATHS[0]}?startIndex={start}"
+
+
 def parse_order_tiles(page: str, today: date) -> list[OrderTile]:
     """Return every order line found on an orders page, in page order."""
     matches = list(_TILE_RE.finditer(page))
     tiles: list[OrderTile] = []
-    for position, match in enumerate(matches):
+    for match in matches:
         href = html.unescape(match.group(1))
         label = html.unescape(match.group(2))
         query = {k.lower(): v for k, v in parse_qs(urlparse(href).query).items()}
@@ -391,7 +445,9 @@ def parse_order_tiles(page: str, today: date) -> list[OrderTile]:
                 placed_on=placed_on,
                 delivered_on=delivered_on,
                 delivered_time=_delivered_time(status_text) if delivered_on else None,
-                position=position,
+                position=sum(
+                    1 for t in tiles if t.order_id == order_id and t.title == title
+                ),
             )
         )
     return tiles
@@ -726,17 +782,31 @@ def arrival_days(text: str | None, today: date) -> tuple[date, date] | None:
 
 
 def _named_day(text: str, today: date) -> date | None:
-    """Return the day a timed text names: today, tomorrow, or a weekday."""
+    """Return the day a timed text names: today, tomorrow, or a weekday.
+
+    A language's own pattern first; failing that, the first day word of any
+    language in the text (today, a weekday, tomorrow), so a language need not
+    list every phrasing of a day it already has the words for.
+    """
     match = next((m for p in WINDOW_DAY_PATTERNS if (m := p.match(text))), None)
-    if match is None:
-        return None
-    groups = match.groupdict()
-    if groups.get("weekday"):
-        number = UPCOMING_WEEKDAYS.get(groups["weekday"].lower())
-        if number is None:
-            return None
-        return today + timedelta(days=(number - today.weekday()) % 7)
-    return today + timedelta(days=match["rel"].lower() in TOMORROW_WORDS)
+    if match is not None:
+        groups = match.groupdict()
+        if groups.get("weekday"):
+            number = UPCOMING_WEEKDAYS.get(groups["weekday"].lower())
+            if number is None:
+                return None
+            return today + timedelta(days=(number - today.weekday()) % 7)
+        return today + timedelta(days=match["rel"].lower() in TOMORROW_WORDS)
+    words = _DAY_WORD_RE.findall(text.lower().replace("\u2019", "'"))
+    for position, word in enumerate(words):
+        if word in TODAY_WORDS:
+            return today
+        if (number := UPCOMING_WEEKDAYS.get(word)) is not None:
+            return today + timedelta(days=(number - today.weekday()) % 7)
+        # Spanish "la mañana" is the morning, not tomorrow.
+        if word in TOMORROW_WORDS and words[position - 1 : position] != ["la"]:
+            return today + timedelta(days=1)
+    return None
 
 
 def _overnight(text: str, read_at: datetime, zone: tzinfo) -> tuple[str, str] | None:
@@ -933,6 +1003,36 @@ def parse_delivery_photo(page: str) -> str | None:
     return None
 
 
+def parse_ship_to(page: str) -> dict[str, str | None]:
+    """Return the recipient and address of the tracking page's map card.
+
+    Empty when the page has no such card (the mobile pages have none). The
+    address is left out when Amazon marks it hidden; a locker shows its own
+    address here, not the buyer's home.
+    """
+    card = _MAP_CARD_RE.search(page)
+    if card is None:
+        return {}
+    attrs = {
+        key: html.unescape(value).strip()
+        for key, value in _MAP_ATTR_RE.findall(card.group(0))
+    }
+    hidden = attrs.get("data-hide-address", "").lower() == "true"
+
+    def value(key: str) -> str | None:
+        return attrs.get(key) or None
+
+    city_state_zip = None if hidden else value("data-city-state-zip")
+    zip_match = _US_ZIP_RE.search(city_state_zip) if city_state_zip else None
+    return {
+        "name": value("data-name"),
+        "line1": None if hidden else value("data-line1"),
+        "line2": None if hidden else value("data-line2"),
+        "city_state_zip": city_state_zip,
+        "postal_code": zip_match.group(1) if zip_match else None,
+    }
+
+
 def parse_track_page(page: str, today: date, zone: tzinfo | None) -> TrackInfo:
     """Parse a ship-track page into carrier, tracking id, state and timeline.
 
@@ -967,6 +1067,7 @@ def parse_track_page(page: str, today: date, zone: tzinfo | None) -> TrackInfo:
         delivery_photo_url=parse_delivery_photo(page),
         stops_away=_stops_away(full_state),
         live_token=parse_live_token(page),
+        ship_to=parse_ship_to(page),
     )
 
 
@@ -1046,40 +1147,19 @@ def delivery_window(
 ) -> tuple[str, str] | None:
     """Return the predicted delivery window from a tracking page's state.
 
-    The message names only the times, in the account's language; the countdown
-    to the window's end says which day they fall on and confirms the reading.
+    The message gives the times in the account's language, with the day when
+    it names one (today, tomorrow, a weekday); without one the window is today's.
     """
-    countdown = state.get(_WINDOW_END_KEY)
     message = _promise_message(state)
     match = _WINDOW_RE.search(message) if message else None
-    if zone is None:
+    if zone is None or match is None:
         return None
-    if not isinstance(countdown, int) or isinstance(countdown, bool):
-        if message and (overnight := _overnight(message, read_at, zone)):
-            return overnight
-        day = _named_day(message, read_at.astimezone(zone).date())
-        if match and day is not None and (window := _times_on(message, day, zone)):
-            return window
-        if match:
-            warn_once(
-                f"delivery-window-day={_mask(message)}",
-                f'Amazon announced the delivery window "{_mask(message)}" without'
-                " the countdown that says which day it falls on, so it is left"
-                " out; please share it.",
-            )
-        return None
-    start = _parse_time(match.group(1)) if match else None
-    end = _parse_time(match.group(2)) if match else None
-    expected_end = (read_at + timedelta(milliseconds=countdown)).astimezone(zone)
-    if start is not None and end is not None:
-        day = expected_end.date()
-        window_from = datetime.combine(day, start, tzinfo=zone)
-        window_to = datetime.combine(day, end, tzinfo=zone)
-        if (
-            window_from < window_to
-            and abs(window_to - expected_end) <= _WINDOW_TOLERANCE
-        ):
-            return window_from.isoformat(), window_to.isoformat()
+    if overnight := _overnight(message, read_at, zone):
+        return overnight
+    today = read_at.astimezone(zone).date()
+    day = _named_day(message, today) or today
+    if window := _times_on(message, day, zone):
+        return window
     warn_once(
         f"delivery-window={_mask(message)}",
         f'Amazon announced the delivery window "{_mask(message)}" in a'
@@ -1121,6 +1201,7 @@ def build_record(
     """
     lead = tiles[0]
     tracking_id = track.tracking_id if track else None
+    ship_to = track.ship_to if track else {}
     progress = (track.state.get("progressTracker") if track else None) or {}
     carrier_code = track.carrier_code if track else None
     guessed = None
@@ -1161,4 +1242,9 @@ def build_record(
         "pop_path": lead.pop_path,
         "track_path": track_path,
         "page_state": track.state if track else {},
+        "ship_to_name": ship_to.get("name"),
+        "ship_to_line1": ship_to.get("line1"),
+        "ship_to_line2": ship_to.get("line2"),
+        "ship_to_city_state_zip": ship_to.get("city_state_zip"),
+        "ship_to_postal_code": ship_to.get("postal_code"),
     }

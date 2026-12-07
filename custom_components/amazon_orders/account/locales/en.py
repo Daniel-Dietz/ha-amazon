@@ -21,6 +21,8 @@ LOCALE = Locale(
     },
     status_plausible={
         "out for delivery": ParcelStatus.OUT_FOR_DELIVERY,
+        # amazon.com, beside the "Package delayed in transit" step (#83).
+        "your delivery is taking longer than expected": ParcelStatus.IN_TRANSIT,
         "not yet dispatched": ParcelStatus.REGISTERED,
     },
     months_confirmed={
@@ -91,11 +93,15 @@ LOCALE = Locale(
         "package arrived at a carrier facility": ParcelStatus.IN_TRANSIT,
         "package being processed at carrier facility": ParcelStatus.IN_TRANSIT,
         "package is out for delivery": ParcelStatus.OUT_FOR_DELIVERY,
+        # amazon.com's own fleet (#83).
+        "driver is nearby and arriving soon": ParcelStatus.OUT_FOR_DELIVERY,
+        "package delayed in transit": ParcelStatus.IN_TRANSIT,
         "out for delivery": ParcelStatus.OUT_FOR_DELIVERY,
         "delivered to customer": ParcelStatus.DELIVERED,
         "delivered to letterbox": ParcelStatus.DELIVERED,
     },
-    delivered_events=("delivered",),
+    # "Package delivered near the front door or porch." (#83): the placement varies.
+    delivered_events=("delivered", "package delivered"),
     # "Delivered on November 25 at 9:02 PM" (amazon.com, #62).
     delivered_time=(r"\bat\s+(?P<time>\d{1,2}:\d{2}\s*[ap]m)\b",),
     # #62: an Amazon Now order, delivered minutes after it was placed.
