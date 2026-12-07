@@ -67,6 +67,14 @@ from ..payloads import (
             ParcelStatus.IN_TRANSIT,
         ),
         ("Package is out for delivery.", ParcelStatus.OUT_FOR_DELIVERY),
+        # en, amazon.com's own fleet (#83)
+        ("Driver is nearby and arriving soon", ParcelStatus.OUT_FOR_DELIVERY),
+        ("Package delayed in transit", ParcelStatus.IN_TRANSIT),
+        (
+            "Package delivered near the front door or porch.",
+            ParcelStatus.DELIVERED,
+        ),
+        ("Package delivered to the mailroom.", ParcelStatus.DELIVERED),
         # nl, from an amazon.com.be tracking page
         ("Je pakket is aangekomen bij een Amazon-faciliteit", ParcelStatus.IN_TRANSIT),
         ("Je pakket heeft een Amazon-faciliteit verlaten", ParcelStatus.IN_TRANSIT),
@@ -168,6 +176,8 @@ def test_unmapped_short_status_falls_back_and_is_reported_once(caplog):
         (None, "ORDER_PLACED", ParcelStatus.REGISTERED),
         (None, "IN_TRANSIT", ParcelStatus.IN_TRANSIT),
         (None, "OUT_FOR_DELIVERY", ParcelStatus.OUT_FOR_DELIVERY),
+        # #81: amazon.fr, a parcel waiting at a pickup point.
+        (None, "AVAILABLE_FOR_PICKUP", ParcelStatus.AT_PICKUP_POINT),
     ],
 )
 def test_observed_milestones_and_short_statuses_resolve_silently(
@@ -211,6 +221,14 @@ def test_nothing_mappable_is_unknown_with_one_warning(caplog):
     # Digits are stripped, so a moving date cannot make the warning repeat.
     assert "Something unseen #" in caplog.text
     assert "issues/new" in caplog.text
+
+
+def test_a_late_delivery_line_is_in_transit_and_asks_for_confirmation(caplog):
+    raw = untracked_record()
+    raw["order_status"] = "Your delivery is taking longer than expected"
+    with caplog.at_level(logging.WARNING):
+        assert resolve_status(raw) is ParcelStatus.IN_TRANSIT
+    assert "not seen confirmed" in caplog.text
 
 
 def test_a_line_with_no_status_text_and_no_tracking_is_unknown_not_registered(caplog):
@@ -878,3 +896,21 @@ def test_collected_order_line_is_a_delivered_pickup():
     assert parcel["pickup"] is True
     raw["order_status"] = "Livré le 20 novembre"
     assert normalize_parcel(raw)["pickup"] is False
+
+
+def test_a_parcel_delivered_to_a_pickup_point_waits_there(caplog):
+    # #81: amazon.fr, "Livré au point de collecte Amazon", with no page state.
+    raw = untracked_record()
+    raw["order_status"] = "Livré : 29 novembre"
+    raw["delivered_on"] = "2026-11-29"
+    raw["events"] = [
+        event("2026-11-29T10:17:00", "En cours de livraison"),
+        event("2026-11-29T16:37:00", "Livré au point de collecte Amazon"),
+    ]
+    with caplog.at_level(logging.WARNING):
+        parcel = normalize_parcel(raw)
+    assert parcel["status"] is ParcelStatus.AT_PICKUP_POINT
+    assert parcel["pickup"] is True
+    assert parcel["delivered"] is False
+    assert parcel["delivered_at"] is None
+    assert caplog.text == ""

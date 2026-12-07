@@ -1,9 +1,17 @@
 # Amazon Parcel Tracker
 
+This fork uses the exact published upstream Amazon 1.4.0 tree from
+`ha-parcel-integrations/ha-amazon@1828dd9a75ddbf5aa85d9c09ae20cfefd37db4ab`
+as its installation baseline. Its scheduling correction keeps cached startup
+republishing separate from successful retrieval evidence. Upstream attribution,
+licences, account access and polling intervals are preserved.
+
+<!-- ha-marketplace:exclude-start -->
 [![Release](https://img.shields.io/github/v/release/ha-parcel-integrations/ha-amazon.svg)](https://github.com/ha-parcel-integrations/ha-amazon/releases)
 [![Downloads](https://img.shields.io/github/downloads/ha-parcel-integrations/ha-amazon/total.svg)](https://github.com/ha-parcel-integrations/ha-amazon/releases)
 [![Marketplace](https://img.shields.io/badge/Marketplace-Default-41BDF5.svg)](https://hacs.xyz)
 [![License](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
+<!-- ha-marketplace:exclude-end -->
 
 > 📦 Part of [**ha-parcel-integrations**](https://ha-parcel-integrations.github.io/), a family of package-tracking integrations for Home Assistant that all publish the same parcel format, statuses and events, so they plug into cross-carrier automations and the optional [Parcel Aggregator](https://github.com/ha-parcel-integrations/ha-parcel-aggregator). Browse the other carriers on the website.
 >
@@ -59,6 +67,7 @@ Built on the [ha-parcel-integrations](https://ha-parcel-integrations.github.io/)
 - An Amazon account for the country you want to follow. You sign in on Amazon's own page in your browser, so your password never goes through Home Assistant.
 - A browser on any device to complete that sign-in once (including any verification Amazon asks for).
 
+<!-- ha-marketplace:exclude-start -->
 ## Installation
 
 ### Marketplace (recommended)
@@ -74,6 +83,7 @@ Or click the button below to open it directly in the Marketplace:
 ### Manual
 
 Copy `custom_components/amazon_orders` into your `config/custom_components/` folder and restart Home Assistant.
+<!-- ha-marketplace:exclude-end -->
 
 ## Configuration
 
@@ -83,7 +93,7 @@ Or set it up by hand: add the integration via **Settings → Devices & Services 
 
 1. Pick the Amazon country you shop on.
 2. Open the sign-in link shown in your own browser. It is Amazon's sign-in for the Alexa app. That is expected: Home Assistant signs in as an Alexa device, so it gets a lasting sign-in without ever seeing your password.
-3. Sign in and complete any verification Amazon asks for.
+3. Sign in with the account's **current** login email and complete any verification Amazon asks for. An old email may still log in on Amazon's website, but the sign-in then registers nothing: the "Home Assistant Parcels" device never appears and the orders come back empty.
 4. You end up on a page whose address starts with `https://www.amazon.com/ap/maplanding`, even if you shop on another country's Amazon. It may look blank or like an error, but that page is the goal. Copy its full address from the address bar and paste it back into Home Assistant straight away.
 
 A device named "*your name*'s Home Assistant Parcels" then appears in your Amazon account under *Manage Your Content and Devices*. That is this integration. Removing it there signs Home Assistant out, and Home Assistant then asks you to sign in again.
@@ -206,6 +216,10 @@ Standard HA removal applies: **Settings → Devices & Services → Amazon → �
 A delivered parcel moves from its per-parcel sensor to the delivered sensor automatically.
 
 Each parcel's `contents` shows the titles of its order lines; the `amazon_orders.update_contents` action replaces that with your own text for a tracking code (an empty text clears it); it also titles the calendar event and shows on the next-delivery sensor. With several accounts it goes to every account that lists the code; name one with the optional `config_entry_id` (needed for a code no account lists yet).
+
+### Next expected update
+
+The diagnostic **Next expected update** sensor estimates when the next automatic refresh is due, so a dashboard can tell current data from a stalled integration. It follows the current polling schedule, including cached republishing after Home Assistant starts, and is unknown when polling is disabled or no schedule is known. The last successful retrieval remains separate; allow a small grace period, since the time is an estimate. See [Polling diagnostics](docs/polling-diagnostics.md).
 
 ## Parcel status reference
 
@@ -345,6 +359,7 @@ logger:
 
 - **Setup keeps asking me to sign in again** — Amazon ended the stored sign-in (for example after a password change or a security check). Follow the sign-in steps again; nothing else needs to change.
 - **I don't end up on a `maplanding` page** — finish every step Amazon shows (verification code, passkey, puzzle) in the same browser tab. If you land on another Amazon page, open a fresh sign-in link from Home Assistant and try again, if needed in a private window.
+- **Setup works but every sensor stays at 0, and no "Home Assistant Parcels" device shows up in my Amazon account** — you probably signed in with an old login email that Amazon still accepts on its website. Remove the entry and add it again with the account's current login email.
 - **The pasted address is rejected** — copy the whole address, including everything after the `?`, and paste it straight away. If it still fails, open a fresh sign-in link; each link is meant for one sign-in.
 - **A parcel shows `unknown`** — Amazon said something we have not mapped yet. The log line "Unrecognised Amazon status" names it: please [open an issue](https://github.com/ha-parcel-integrations/ha-amazon/issues/new?template=unrecognised_status.yml) with that line.
 - **An order shows up as a parcel named after a shipment code** — that order line has no tracking page yet, so it is keyed on Amazon's shipment code until a tracking id appears.

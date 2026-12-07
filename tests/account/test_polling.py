@@ -31,6 +31,7 @@ from custom_components.amazon_orders.const import (
     MID_INTERVAL_MINUTES,
     STAGGER_MINUTES,
 )
+from custom_components.amazon_orders.sensor import AmazonNextUpdateSensor
 
 from ..fakes import fake_client
 from ..payloads import COUNTRY, active_record
@@ -272,6 +273,8 @@ async def test_failed_poll_drops_the_overnight_interval(hass):
     client.async_get_parcels.return_value = []
     coordinator = AmazonCoordinator(hass, client, entry)
     coordinator.update_interval = timedelta(hours=5, minutes=40)
+    last_success = datetime(2026, 1, 15, 5, tzinfo=UTC)
+    coordinator.last_success_time = last_success
 
     noon = datetime(2026, 1, 15, 12, tzinfo=UTC)
     with (
@@ -288,3 +291,45 @@ async def test_failed_poll_drops_the_overnight_interval(hass):
     assert coordinator.update_interval <= timedelta(
         minutes=IDLE_INTERVAL_MINUTES + STAGGER_MINUTES
     )
+
+    assert coordinator.poll_schedule_time == noon
+    assert coordinator.last_success_time == last_success
+
+
+@pytest.mark.parametrize(
+    "initial",
+    [datetime(2026, 12, 7, 10, tzinfo=UTC), datetime(2026, 12, 7, 23, 55, tzinfo=UTC)],
+)
+async def test_cached_startup_handoff_reschedules_without_a_successful_poll(
+    hass, initial
+):
+    entry = _entry()
+    entry.add_to_hass(hass)
+    client = fake_client()
+    client.async_get_parcels.return_value = [active_record()]
+    coordinator = AmazonCoordinator(hass, client, entry)
+    resumed = initial + timedelta(minutes=10)
+    path = "custom_components.amazon_orders.account.coordinator"
+    try:
+        with (
+            patch(path + ".datetime", wraps=datetime) as clock,
+            patch(path + ".dt_util.now", return_value=initial),
+        ):
+            clock.now.return_value = initial
+            coordinator.async_set_updated_data(await coordinator._async_update_data())
+        assert coordinator.last_success_time == initial
+        assert client.async_get_parcels.await_count == 1
+
+        with patch(path + ".dt_util.now", return_value=resumed):
+            await coordinator.async_hand_off_after_start()
+
+        sensor = AmazonNextUpdateSensor(coordinator, entry)
+        assert sensor.available
+        assert sensor.native_value == resumed + coordinator.update_interval
+        assert coordinator.last_success_time == initial
+        assert client.async_get_parcels.await_count == 1
+    finally:
+        await coordinator.async_shutdown()
+        await hass.async_block_till_done()
+        await hass.async_stop(force=True)
+        await hass.async_block_till_done()

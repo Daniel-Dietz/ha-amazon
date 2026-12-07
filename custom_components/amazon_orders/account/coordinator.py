@@ -230,6 +230,8 @@ class AmazonCoordinator(DataUpdateCoordinator[list[dict]]):
         self._cached_device_id: str | None = None
         # Timestamp of the last successful poll (diagnostic sensor).
         self.last_success_time: datetime | None = None
+        # A cached publish also reschedules polling without a new retrieval.
+        self.poll_schedule_time: datetime | None = None
         self.live: LiveTracker | None = (
             LiveTracker(hass, entry, client, self.async_request_refresh)
             if entry.options.get(CONF_LIVE_TRACKING, DEFAULT_LIVE_TRACKING)
@@ -358,6 +360,7 @@ class AmazonCoordinator(DataUpdateCoordinator[list[dict]]):
                 _hottest_tier_minutes(self.data or [], now),
                 self.config_entry.entry_id,
             )
+            self.poll_schedule_time = dt_util.as_utc(now)
             raise
 
     async def _async_poll(self) -> list[dict]:
@@ -468,6 +471,7 @@ class AmazonCoordinator(DataUpdateCoordinator[list[dict]]):
         self.update_interval = _next_update_interval(
             now, self._current_tier_minutes, self.config_entry.entry_id
         )
+        self.poll_schedule_time = dt_util.as_utc(now)
         return normalized_active
 
     def _carry_known_state(self, parcels: list[dict]) -> None:

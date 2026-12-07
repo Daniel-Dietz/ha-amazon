@@ -55,13 +55,15 @@ _MILESTONE_MAP: dict[str, ParcelStatus] = {
 
 # The tracking page's language-independent status code. Anything not listed
 # is reported once so the map can grow. ``PICKED_UP`` is the recipient
-# collecting the parcel, e.g. from a parcel locker.
+# collecting the parcel, e.g. from a parcel locker; ``AVAILABLE_FOR_PICKUP`` is
+# the parcel waiting at a pickup point (amazon.fr, #81).
 _SHORT_STATUS_MAP: dict[str, ParcelStatus] = {
     "ORDER_PLACED": ParcelStatus.REGISTERED,
     "IN_TRANSIT": ParcelStatus.IN_TRANSIT,
     "OUT_FOR_DELIVERY": ParcelStatus.OUT_FOR_DELIVERY,
     "DELIVERED": ParcelStatus.DELIVERED,
     "PICKED_UP": ParcelStatus.DELIVERED,
+    "AVAILABLE_FOR_PICKUP": ParcelStatus.AT_PICKUP_POINT,
 }
 
 # A shipment Amazon cannot follow, such as a letter sent without tracking
@@ -492,7 +494,8 @@ def normalize_parcel(raw: dict, *, include_history: bool = False) -> dict:
     The **keys of the returned dict are the contract**: every carrier in the
     suite returns exactly these, in this order. A key is ``None`` when Amazon
     does not expose it — never omitted. Amazon's pages carry no sender,
-    receiver, weight or dimensions, and no pickup point name; the delivery window only
+    weight or dimensions, and no pickup point name; the receiver is the
+    tracking page's ship-to name, when that page has one; the delivery window only
     when the tracking page predicts one. ``contents`` is the titles of the order
     lines, which the coordinator replaces with the user's own text when there is one.
     """
@@ -512,7 +515,7 @@ def normalize_parcel(raw: dict, *, include_history: bool = False) -> dict:
         "carrier": _carrier(raw),
         "barcode": _barcode(raw),
         "sender": None,
-        "receiver": None,
+        "receiver": raw.get("ship_to_name") or None,
         "contents": _contents(raw),
         "status": status,
         "raw_status": _raw_status(raw),
